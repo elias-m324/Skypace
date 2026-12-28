@@ -611,6 +611,10 @@ dialog.sheet .toasts { position: fixed; }
 .yt-box.tap { pointer-events: auto; }
 .card-actions { flex-wrap: wrap; }
 
+.music-year { display: flex; align-items: center; gap: 10px; font-weight: 600; margin-bottom: 4px; }
+.music-row .song { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.moment-photo { display: block; width: 100%; max-height: 52vh; object-fit: cover; border-radius: 16px; }
+
 </style>
 </head>
 <body>
@@ -2593,8 +2597,19 @@ const Music = {
   audio: null, silence: '', urls: new Map(), current: null, token: 0, listener: null, yt: null, ytHost: null, ytTimer: 0,
   canYouTube: !IN_CLAUDE && /^https?:$/.test(location.protocol),
 
-  setting: key => Store.cfg.music[key] || null,
-  assigned: () => Object.keys(Store.cfg.music).filter(k => Store.cfg.music[k]).sort(),
+  key: null,
+  /** Alle Lieder eines Monats. Ältere Einträge haben genau eines ohne Liste. */
+  songs(key) {
+    const s = Store.cfg.music[key];
+    if (!s) return [];
+    return Array.isArray(s.songs) ? s.songs : s.type ? [{ ...s, id: key }] : [];
+  },
+  /** Was hier abspielbar ist; sonst alle, damit der Hinweis erscheint. */
+  queue(key) {
+    const all = this.songs(key), usable = all.filter(s => s.type === 'file' || this.canYouTube);
+    return usable.length ? usable : all;
+  },
+  assigned() { return Object.keys(Store.cfg.music).filter(k => this.songs(k).length).sort(); },
   notify() { this.listener?.(this.current); },
 
   /** Muss direkt in einem Klick aufgerufen werden, sonst darf der Browser nichts abspielen. */
@@ -2604,56 +2619,59 @@ const Music = {
     this.audio.src = this.silence;
     this.audio.play().catch(() => {});
     this.current = null;
+    this.key = null;
   },
-  async play(key) {
+  async play(key, index = 0) {
     const token = ++this.token;
     this.halt();
     this.current = null;
-    const s = this.setting(key);
+    this.key = key;
+    const list = this.queue(key), s = list[index];
     if (!s) return this.notify();
     if (s.type === 'file') {
-      const row = await Store.getAudio(key).catch(() => null);
+      const row = await Store.getAudio(s.id).catch(() => null);
       if (token !== this.token) return;
-      if (!row) this.current = { key, title: `${s.title} liegt auf einem anderen Gerät`, missing: true };
+      if (!row) this.current = { key, index, title: `${s.title} liegt auf einem anderen Gerät`, missing: true };
       else {
-        if (!this.urls.has(key)) this.urls.set(key, URL.createObjectURL(row.blob));
-        this.current = { key, title: s.title };
+        if (!this.urls.has(s.id)) this.urls.set(s.id, URL.createObjectURL(row.blob));
+        this.current = { key, index, title: s.title };
         this.audio ||= Object.assign(new Audio(), { loop: true });
-        this.audio.src = this.urls.get(key);
+        this.audio.src = this.urls.get(s.id);
         this.clip(token);
         this.audio.play().catch(() => {});
       }
     } else if (this.canYouTube) {
-      this.current = { key, title: s.title };
+      this.current = { key, index, title: s.title };
       this.playYouTube(s.videoId, token);
-    } else this.current = { key, title: 'YouTube ist in dieser Version gesperrt', missing: true };
+    } else this.current = { key, index, title: 'YouTube ist in dieser Version gesperrt', missing: true };
     this.notify();
   },
-  /** Spielt die Musik des Monats, sonst die nächstliegende frühere. */
-  playBest(key) {
-    const all = this.assigned(), usable = all.filter(k => this.playable(k));
-    const list = usable.length ? usable : all;
-    const best = list.includes(key) ? key : list.filter(k => k <= key).at(-1) || list[0];
-    if (best) return this.play(best);
+  /** Genau die Musik dieses Monats; hat er keine, bleibt es still. */
+  playMonth(key) {
+    if (this.key === key) return;
+    if (this.songs(key).length) return this.play(key);
     this.stop();
+    this.key = key;
   },
+  /** Blättert nur durch die Lieder des laufenden Monats. */
   skip() {
-    const all = this.assigned(), usable = all.filter(k => this.playable(k));
-    const list = usable.length ? usable : all;
-    if (!list.length) return;
-    const next = list[(list.indexOf(this.current?.key) + 1) % list.length];
-    this.play(next);
+    const count = this.queue(this.key).length;
+    if (count > 1) this.play(this.key, ((this.current?.index ?? 0) + 1) % count);
   },
-  /** Ende eines Ausschnitts: nächstes Lied, bei nur einem von vorn. */
+  /** Ende eines Liedes oder Ausschnitts: nächstes im Monat, bei nur einem von vorn. */
   clipDone(restart) {
-    if (this.assigned().filter(k => this.playable(k)).length > 1) this.skip();
+    if (this.queue(this.key).length > 1) this.skip();
     else restart();
   },
   clip(token) {
     const a = this.audio;
     a.onloadedmetadata = a.ontimeupdate = a.onended = null;
-    a.loop = !Store.cfg.clip;
-    if (!Store.cfg.clip) return;
+    const several = this.queue(this.key).length > 1;
+    a.loop = !Store.cfg.clip && !several;
+    if (!Store.cfg.clip) {
+      if (several) a.onended = () => { if (token === this.token) this.skip(); };
+      return;
+    }
     let from = null;
     const again = () => { a.currentTime = from; a.play().catch(() => {}); };
     const done = () => { if (token === this.token && from !== null) this.clipDone(again); };
@@ -2661,7 +2679,6 @@ const Music = {
     a.ontimeupdate = () => { if (from !== null && a.currentTime >= from + CLIP.length) done(); };
     a.onended = done;
   },
-  playable(key) { const s = this.setting(key); return !!s && (s.type === 'file' || this.canYouTube); },
 
   halt() {
     clearInterval(this.ytTimer);
@@ -2671,7 +2688,7 @@ const Music = {
     this.yt = null;
     if (this.ytHost) put(this.ytHost);
   },
-  stop() { this.token++; this.halt(); this.current = null; this.notify(); },
+  stop() { this.token++; this.halt(); this.current = null; this.key = null; this.notify(); },
   pause() { this.audio?.pause(); this.yt?.pauseVideo?.(); },
   resume() {
     if (!this.current || this.current.missing) return;
@@ -2694,7 +2711,7 @@ const Music = {
         videoId, width: 200, height: 200,
         playerVars: {
           autoplay: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, playsinline: 1,
-          ...(clip ? { start: CLIP.start } : { loop: 1, playlist: videoId }),
+          ...(clip ? { start: CLIP.start } : this.queue(this.key).length > 1 ? {} : { loop: 1, playlist: videoId }),
         },
         events: {
           onReady: e => {
@@ -2714,7 +2731,7 @@ const Music = {
               }
               started = true;
             }
-            if (e.data === 0 && clip) this.clipDone(() => rewind(e.target));
+            if (e.data === 0 && (clip || this.queue(this.key).length > 1)) this.clipDone(() => rewind(e.target));
           },
         },
       });
@@ -2728,23 +2745,25 @@ const Music = {
     if (!$('#ytApi')) document.head.append(h('script', { id: 'ytApi', src: 'https://www.youtube.com/iframe_api' }));
   },
 
+  saveSongs(key, songs) {
+    Store.saveSettings({ music: { [key]: songs.length ? { songs, type: null } : null } });
+  },
   async setFile(key, file) {
     if (file.size > 40e6) throw new Error('Die Datei ist größer als 40 MB.');
-    await Store.putAudio(key, file, file.name);
-    URL.revokeObjectURL(this.urls.get(key));
-    this.urls.delete(key);
-    Store.saveSettings({ music: { [key]: { type: 'file', title: file.name.replace(/\.[^.]+$/, '') } } });
+    const id = `${key}#${uid()}`;
+    await Store.putAudio(id, file, file.name);
+    this.saveSongs(key, [...this.songs(key), { id, type: 'file', title: file.name.replace(/\.[^.]+$/, '') }]);
   },
   setYouTube(key, url) {
     const videoId = youTubeId(url);
     if (!videoId) throw new Error('Das sieht nicht nach einem YouTube-Link aus.');
-    Store.saveSettings({ music: { [key]: { type: 'yt', videoId, url, title: 'YouTube-Video' } } });
+    this.saveSongs(key, [...this.songs(key), { id: `${key}#${uid()}`, type: 'yt', videoId, url, title: 'YouTube-Video' }]);
   },
-  async remove(key) {
-    await Store.delAudio(key).catch(() => {});
-    URL.revokeObjectURL(this.urls.get(key));
-    this.urls.delete(key);
-    Store.saveSettings({ music: { [key]: null } });
+  async remove(key, id) {
+    await Store.delAudio(id).catch(() => {});
+    URL.revokeObjectURL(this.urls.get(id));
+    this.urls.delete(id);
+    this.saveSongs(key, this.songs(key).filter(s => s.id !== id));
   },
   async choose(key) {
     const file = await pickFile('audio/*,.mp3,.m4a,.aac,.ogg,.wav,.flac');
@@ -2763,7 +2782,7 @@ function maybeAskMonthMusic() {
   if (Watch.state || Watch.countdown || Breath.session || $('dialog[open]') || $('.overlay')) return;
   const first = !cfg.monthSeen;
   Store.saveSettings({ monthSeen: month });
-  if (first || !cfg.askMusic || Music.setting(month) || !Store.runs.length) return;
+  if (first || !cfg.askMusic || Music.songs(month).length || !Store.runs.length) return;
   openSheet(`Neuer Monat, neue Musik?`, (body, api) => {
     put(body,
       h('p', { class: 'lead', text: `Was soll im ${MONTHS[Number(month.slice(5)) - 1]} zu Diashow und Rückblick laufen?` }),
@@ -3343,18 +3362,29 @@ const TableView = {
 function musicRows(year) {
   return MONTHS.map((name, i) => {
     const key = `${year}-${pad(i + 1)}`;
-    const s = Music.setting(key);
+    const songs = Music.songs(key);
     return h('div', { class: 'music-row' },
-      h('div', { style: { minWidth: '0' } }, h('span', { class: 'm', text: name }), h('span', { class: 't', text: s ? s.title : 'keine Musik' })),
+      h('div', { style: { minWidth: '0' } }, h('span', { class: 'm', text: `${name} ${year}` }), songs.length ? null : h('span', { class: 't', text: 'keine Musik' })),
       h('div', { class: 'acts' },
-        h('button', { type: 'button', class: 'btn small', text: s ? 'Ändern' : 'Datei wählen', onclick: () => Music.choose(key) }),
-        s ? h('button', { type: 'button', class: 'icon-btn quiet', 'aria-label': `Musik für ${name} entfernen`, onclick: () => Music.remove(key) }, icon('trash')) : null),
+        h('button', { type: 'button', class: 'btn small', text: 'Datei hinzufügen', onclick: () => Music.choose(key) })),
+      songs.map(s => h('div', { class: 'song' }, h('span', { class: 't', text: s.title }),
+        h('button', { type: 'button', class: 'icon-btn quiet', 'aria-label': `${s.title} aus ${name} ${year} entfernen`, onclick: () => Music.remove(key, s.id) }, icon('trash')))),
       youTubeField(key));
   });
 }
+/** Jahreswahl für die Musik: alle Jahre mit Läufen oder Musik und die Nachbarn von heute. */
+function musicYearPicker(rows) {
+  const now = Number(todayISO().slice(0, 4));
+  const years = uniq([...Data.years(), ...Music.assigned().map(k => k.slice(0, 4)), ...[now - 1, now, now + 1].map(String)]).sort().reverse();
+  const select = h('select', { 'aria-label': 'Jahr für die Musik', onchange: () => { Gallery.musicYear = select.value; put(rows, musicRows(select.value)); } },
+    years.map(y => h('option', { value: y, text: y })));
+  select.value = Gallery.musicYear || (Data.view.year === 'all' ? String(now) : Data.view.year);
+  put(rows, musicRows(select.value));
+  return h('label', { class: 'music-year' }, h('span', { text: 'Jahr' }), select);
+}
 
 const Gallery = {
-  musicOpen: false,
+  musicOpen: false, musicYear: '',
   items(runs) {
     return [...runs].reverse().flatMap(run => run.images.map(ref => ({ run, ref })));
   },
@@ -3366,11 +3396,12 @@ const Gallery = {
       const key = item.run.date.slice(0, 7);
       groups.set(key, [...(groups.get(key) || []), item]);
     }
-    const year = Data.view.year === 'all' ? todayISO().slice(0, 4) : Data.view.year;
+    const rows = h('div');
     const music = h('details', { class: 'fold', open: this.musicOpen },
       h('summary', null, 'Musik pro Monat', h('span', { class: 'fold-value', text: `${Music.assigned().length || 'keine'} hinterlegt` })),
       h('div', { class: 'fold-body' },
-        h('div', null, musicRows(year)),
+        musicYearPicker(rows),
+        rows,
         h('p', { class: 'hint', text: Music.canYouTube
           ? 'Musikdateien bleiben auf diesem Gerät. Beim Exportieren werden sie mitgesichert.'
           : 'Musikdateien bleiben auf diesem Gerät; der Export nimmt sie mit. YouTube-Links werden hier gespeichert, aber erst in der HTML-Datei auf einem Webserver abgespielt: Claude-Seiten dürfen YouTube nicht einbinden.' })));
@@ -3421,7 +3452,7 @@ const Slideshow = {
     Music.listener = current => {
       trackRow.hidden = !current;
       track.textContent = current?.title || '';
-      skip.hidden = Music.assigned().length < 2;
+      skip.hidden = !current || Music.queue(current.key).length < 2;
     };
     const s = this.state = { el, items, index: start, playing: autoplay, timer: 0, idle: 0, layers, active: 0, fx, title, sub, playButton, token: 0 };
     s.wake = () => {
@@ -3458,17 +3489,14 @@ const Slideshow = {
     const s = this.state;
     s.playing = !s.playing;
     this.paintPlay();
-    if (s.playing) { if (Music.current) Music.resume(); else this.music(); this.schedule(); } else { Music.pause(); clearTimeout(s.timer); }
+    if (s.playing) { this.music(); Music.resume(); this.schedule(); } else { Music.pause(); clearTimeout(s.timer); }
     s.wake();
   },
   /** Musik läuft nur, während die Show läuft, nicht beim bloßen Ansehen eines Fotos. */
   music() {
     const s = this.state;
     if (!s.playing || !Store.cfg.slideMusic) return;
-    const month = s.items[s.index].run.date.slice(0, 7);
-    if (!Music.current) Music.playBest(month);
-    else if (Music.current.key !== month && Music.setting(month) && s.month !== month) Music.play(month);
-    s.month = month;
+    Music.playMonth(s.items[s.index].run.date.slice(0, 7));
   },
   schedule() {
     const s = this.state;
@@ -3601,7 +3629,7 @@ function buildSlides(kind, start, runs) {
   if (runs.length > 1) {
     const slide = [kicker('Dein längster Lauf'), huge(longest.distance / 1000, 1), xl('Kilometer'),
       line(`${fmtDate(longest.date, 'day')}${longest.place ? ` · ${longest.place}` : ''} · ${fmtDuration(longest.duration)}`)];
-    slides.push({ parts: slide, photo: longest.images[0] });
+    slides.push({ parts: slide, photo: longest.images[0], month: longest.images.length ? longest.date.slice(0, 7) : null });
   }
 
   const weathers = tally(runs.map(r => r.weather)).slice(0, 4);
@@ -3631,8 +3659,16 @@ function buildSlides(kind, start, runs) {
       line(strong ? `${strong} von ${moods.length} Läufen fandest du gut oder stark.` : 'Trotzdem rausgegangen. Das zählt.'));
   }
 
-  const photos = asc.flatMap(r => r.images).slice(-4);
-  if (photos.length) add(kicker('Momente'), h('div', { class: 'collage' }, photos.map(ref => Store.setImg(h('img', { alt: 'Foto vom Lauf' }), ref))));
+  // Jedes Foto einzeln, damit die Musik zu seinem Monat passt: im Jahr eines pro Monat.
+  const withPhoto = asc.filter(r => r.images.length);
+  const moments = kind === 'year' ? [...new Map(withPhoto.map(r => [r.date.slice(0, 7), r])).values()] : withPhoto.slice(-4);
+  for (const r of moments) {
+    slides.push({
+      month: r.date.slice(0, 7),
+      parts: [kicker(`Momente · ${monthLabel(r.date.slice(0, 7))}`), Store.setImg(h('img', { class: 'moment-photo', alt: 'Foto vom Lauf' }), r.images[0]),
+        line(`${fmtDate(r.date, 'day')}${r.place ? ` · ${r.place}` : ''} · ${fmtDistance(r.distance)}`)],
+    });
+  }
 
   const fact = (value, label) => h('div', null, h('b', { text: value }), label);
   slides.push({
@@ -3671,7 +3707,7 @@ const Story = {
     el.append(ytHost);
     Music.ytHost = ytHost;
     Music.listener = current => {
-      put(music, current ? [icon('music'), track, Music.assigned().length > 1 ? skip : null] : null);
+      put(music, current ? [icon('music'), track, Music.queue(current.key).length > 1 ? skip : null] : null);
       track.textContent = current?.title || '';
     };
     const s = this.state = { el, slides, bars, slide, stage, index: 0, elapsed: 0, held: false, raf: 0, last: 0, downAt: 0 };
@@ -3693,7 +3729,9 @@ const Story = {
     Screen.open(el);
     Screen.full();
     el.focus({ preventScroll: true });
-    if (Store.cfg.rewindMusic) Music.playBest(todayISO(addDays(PERIODS[kind].shift(start, 1), -1)).slice(0, 7));
+    // Folien ohne Foto: der jüngste Monat des Zeitraums, für den Musik hinterlegt ist.
+    const months = runs.map(r => r.date.slice(0, 7));
+    s.baseMonth = months.find(k => Music.songs(k).length) || months[0];
     this.show(0);
     const tick = now => {
       if (this.state !== s) return;
@@ -3714,6 +3752,7 @@ const Story = {
     s.index = clamp(index, 0, s.slides.length - 1);
     s.elapsed = 0;
     const data = s.slides[s.index];
+    if (Store.cfg.rewindMusic) Music.playMonth(data.month || s.baseMonth);
     const [background, color] = data.final ? ['#c0442c', '#fff'] : SLIDE_COLORS[s.index % SLIDE_COLORS.length];
     s.el.style.backgroundColor = background;
     s.el.style.color = color;
@@ -4131,7 +4170,11 @@ async function importData(entries, data, prefix, replace, progress) {
   }
   const music = {};
   for (const [key, value] of Object.entries(theirs.music || {})) {
-    if (/^\d{4}-\d{2}$/.test(key) && value && !Store.cfg.music[key]) music[key] = value;
+    if (!/^\d{4}-\d{2}$/.test(key) || !value) continue;
+    const incoming = Array.isArray(value.songs) ? value.songs : value.type ? [{ ...value, id: key }] : [];
+    const have = Music.songs(key);
+    const fresh = incoming.filter(s => !have.some(x => x.id === s.id));
+    if (fresh.length) music[key] = { songs: [...have, ...fresh], type: null };
   }
   if (Object.keys(music).length) patch.music = music;
   for (const a of Array.isArray(data.audio) ? data.audio : []) {
@@ -4279,7 +4322,7 @@ function scheduleRender() {
   }, 20);
 }
 
-/* ---------- Bereiche ein- und ausklappen (merkt sich der Browser) ---------- */
+/* ---------- Bereiche ein- und ausklappen ---------- */
 function setCollapsed(panel, closed) {
   panel.classList.toggle('collapsed', closed);
   const button = $('.collapse', panel);
@@ -4289,7 +4332,6 @@ function setCollapsed(panel, closed) {
 }
 function togglePanel(panel, closed = !panel.classList.contains('collapsed')) {
   setCollapsed(panel, closed);
-  lsSet('ra.collapsed', { ...lsGet('ra.collapsed', {}), [panel.id]: closed });
   // Karten und Kalender messen ihre Breite: beim Öffnen neu zeichnen.
   if (!closed && panel.id === 'laeufe') Data.refresh();
 }
@@ -4298,7 +4340,8 @@ function expandPanel(id) {
   if (panel.classList.contains('collapsed')) togglePanel(panel, false);
 }
 function initPanels() {
-  const saved = lsGet('ra.collapsed', {});
+  // Beim Start sind nur Eingabe und Auswertung offen.
+  const open = ['eintragen', 'laeufe'];
   for (const panel of $$('.panel')) {
     const gear = $('.gear', panel);
     const button = iconBtn('down', '', () => togglePanel(panel));
@@ -4307,7 +4350,7 @@ function initPanels() {
     gear.before(actions);
     actions.append(gear);
     $('.panel-head', panel).firstElementChild.addEventListener('click', () => togglePanel(panel));
-    setCollapsed(panel, !!saved[panel.id]);
+    setCollapsed(panel, !open.includes(panel.id));
   }
 }
 
